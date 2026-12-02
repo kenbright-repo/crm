@@ -1,0 +1,43 @@
+@import 'frappe-ui/style.css';
+/* after frappe-ui so its token overrides win the cascade */
+@import './theme/kenbright.css';
+
+@layer components {
+  .prose-f {
+    @apply break-words
+			max-w-none
+			prose
+			prose-code:break-all
+			prose-code:whitespace-pre-wrap
+			prose-img:border
+			prose-img:rounded-6
+			prose-sm
+			prose-table:table-fixed
+			prose-td:border
+			prose-td:border-outline-gray-2
+			prose-td:p-2
+			prose-td:relative
+			prose-th:bg-surface-gray-2
+			prose-th:border
+			prose-th:border-outline-gray-2
+			prose-th:p-2
+			prose-th:relative;
+  }
+}
+
+/* Reka menu content (e.g. the kebab menu inside PrimaryDropdown) portals to
+   <body> without a z-index, so it falls behind frappe-ui Popover content
+   (z-[100]). Lift menus above popovers so nested menus stay visible. */
+.menu-content {
+  z-index: 101;
+}
+
+/* the editor's @ list is attached to the page body, so let it take clicks while a dialog is open */
+[role='dialog'][aria-label='Suggestions'] {
+  pointer-events: auto;
+}
+
+/* mentions show a hover card, so use the arrow instead of the text cursor */
+.mention[data-id] {
+  cursor: default;
+}

@@ -1,0 +1,288 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Kenbright CRM on AWS: private S3 bucket for attachments and backups, ECR repository for
+  the image, and one EC2 host running the Docker Compose stack in deploy/aws. The instance
+  role grants S3 access, so no AWS keys go into the application config.
+
+Parameters:
+  SiteDomain:
+    Type: String
+    Description: Public hostname of the CRM, e.g. crm.kenbright.co.ke (also the Frappe site name)
+  InstanceType:
+    Type: String
+    Default: t3.large
+    AllowedValues: [t3.medium, t3.large, t3.xlarge, m6i.large, m6i.xlarge, m7i.large, m7i.xlarge]
+    Description: t3.large (8 GB) is comfortable for a team; t3.medium works for small ones
+  VolumeSize:
+    Type: Number
+    Default: 40
+    MinValue: 20
+    Description: Root disk in GB (database, image layers; files live in S3)
+  BackupRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Days to keep the daily database backups in S3
+  AllowedSshCidr:
+    Type: String
+    Default: ""
+    Description: >
+      Optional CIDR allowed to SSH (port 22). Leave empty and use SSM Session Manager instead.
+  KeyName:
+    Type: String
+    Default: ""
+    Description: Optional EC2 key pair for SSH
+  RepoUrl:
+    Type: String
+    Default: ""
+    Description: >
+      Optional git URL of this CRM repo. When set, it is cloned to /opt/kenbright-crm on boot
+      (use https://<token>@github.com/... for a private repo).
+  RepoBranch:
+    Type: String
+    Default: develop
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  HasSsh: !Not [!Equals [!Ref AllowedSshCidr, ""]]
+  HasKey: !Not [!Equals [!Ref KeyName, ""]]
+
+Resources:
+  # ---------- storage ----------
+
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # a deleted or overwritten attachment can be recovered for 30 days
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-backups
+            Status: Enabled
+            TagFilters:
+              - Key: crm-backup
+                Value: "true"
+            ExpirationInDays: !Ref BackupRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # the app redirects browsers to presigned URLs; scripts that fetch() a file need CORS
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [GET, HEAD]
+            AllowedOrigins: [!Sub "https://${SiteDomain}"]
+            AllowedHeaders: ["*"]
+            MaxAge: 3600
+
+  FilesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FilesBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt FilesBucket.Arn
+              - !Sub "${FilesBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  ImageRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      # name left to CloudFormation: ECR wants lowercase, stack names needn't be
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules": [{"rulePriority": 1, "description": "keep the last 10 images",
+            "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10},
+            "action": {"type": "expire"}}]}
+
+  # ---------- access ----------
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # shell access through SSM Session Manager, no open SSH port needed
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+      Policies:
+        - PolicyName: crm-files
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt FilesBucket.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:PutObjectTagging
+                  - s3:AbortMultipartUpload
+                Resource: !Sub "${FilesBucket.Arn}/*"
+        # lets scripts/build-image.sh push from the instance itself
+        - PolicyName: crm-image-push
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchCheckLayerAvailability
+                Resource: !GetAtt ImageRepository.Arn
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---------- network ----------
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Kenbright CRM web traffic
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - !If
+          - HasSsh
+          - IpProtocol: tcp
+            FromPort: 22
+            ToPort: 22
+            CidrIp: !Ref AllowedSshCidr
+          - !Ref AWS::NoValue
+
+  # ---------- host ----------
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        # IMDSv2 only; hop limit 2 so containers (one network hop further) can reach the
+        # instance role credentials
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: !Ref VolumeSize
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: false
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      KeyName: !If [HasKey, !Ref KeyName, !Ref AWS::NoValue]
+      SecurityGroupIds: [!GetAtt WebSecurityGroup.GroupId]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-crm"
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y docker git
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fsSL "https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-x86_64" \
+            -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+          curl -fsSL "https://github.com/docker/buildx/releases/download/v0.17.1/buildx-v0.17.1.linux-amd64" \
+            -o /usr/local/lib/docker/cli-plugins/docker-buildx
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-buildx
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+
+          # read by deploy/aws/scripts/*.sh; .env in the repo can override any of it
+          cat > /etc/kenbright-crm.env <<'ENV'
+          SITE_NAME=${SiteDomain}
+          DOMAIN=${SiteDomain}
+          CRM_S3_BUCKET=${FilesBucket}
+          AWS_REGION=${AWS::Region}
+          CRM_IMAGE=${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ImageRepository}:latest
+          ECR_REPOSITORY=${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ImageRepository}
+          ENV
+          sed -i 's/^ *//' /etc/kenbright-crm.env
+
+          if [ -n "${RepoUrl}" ]; then
+            git clone --branch "${RepoBranch}" "${RepoUrl}" /opt/kenbright-crm
+            echo "CRM_REPO_URL=${RepoUrl}" >> /etc/kenbright-crm.env
+            echo "CRM_BRANCH=${RepoBranch}" >> /etc/kenbright-crm.env
+            chown -R ec2-user:ec2-user /opt/kenbright-crm
+          fi
+
+  PublicIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref Instance
+
+Outputs:
+  PublicIp:
+    Description: Point an A record for SiteDomain here
+    Value: !Ref PublicIp
+  BucketName:
+    Description: Attachments and backups (CRM_S3_BUCKET)
+    Value: !Ref FilesBucket
+  ImageRepositoryUri:
+    Description: Push the image here (ECR_REPOSITORY)
+    Value: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ImageRepository}"
+  InstanceId:
+    Description: "Connect with: aws ssm start-session --target <InstanceId>"
+    Value: !Ref Instance

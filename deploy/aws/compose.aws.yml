@@ -1,0 +1,162 @@
+# Production stack for one EC2 host (see deploy/aws/README.md).
+#
+# Based on frappe_docker's compose.yaml + mariadb/redis overrides. Files and backups go to
+# S3 through the instance role (no keys in config); the database runs here by default, or
+# on RDS: set DB_HOST and start without the `local-db` profile.
+#
+#   docker compose -f compose.aws.yml --env-file .env --profile local-db up -d
+#   docker compose -f compose.aws.yml --env-file .env --profile local-db --profile https up -d
+
+name: kenbright-crm
+
+x-image: &image
+  image: ${CRM_IMAGE:?set CRM_IMAGE, the image built by scripts/build-image.sh}
+  pull_policy: ${PULL_POLICY:-missing}
+  restart: unless-stopped
+
+# crm/storage/s3.py reads these; credentials come from the EC2 instance role
+x-s3-env: &s3_env
+  CRM_S3_BUCKET: ${CRM_S3_BUCKET:-}
+  AWS_REGION: ${AWS_REGION:-}
+  CRM_S3_KEY_PREFIX: ${CRM_S3_KEY_PREFIX:-crm}
+  CRM_S3_KMS_KEY_ID: ${CRM_S3_KMS_KEY_ID:-}
+  CRM_S3_BACKUP: ${CRM_S3_BACKUP:-1}
+
+x-backend: &backend
+  <<: *image
+  environment: *s3_env
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+  depends_on:
+    configurator:
+      condition: service_completed_successfully
+
+services:
+  configurator:
+    <<: *image
+    restart: on-failure
+    entrypoint: ["bash", "-c"]
+    command:
+      - >
+        ls -1 apps > sites/apps.txt;
+        bench set-config -g db_host $$DB_HOST;
+        bench set-config -gp db_port $$DB_PORT;
+        bench set-config -g redis_cache "redis://$$REDIS_CACHE";
+        bench set-config -g redis_queue "redis://$$REDIS_QUEUE";
+        bench set-config -g redis_socketio "redis://$$REDIS_QUEUE";
+        bench set-config -gp socketio_port $$SOCKETIO_PORT;
+    environment:
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-3306}
+      REDIS_CACHE: ${REDIS_CACHE:-redis-cache:6379}
+      REDIS_QUEUE: ${REDIS_QUEUE:-redis-queue:6379}
+      SOCKETIO_PORT: 9000
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+    depends_on:
+      db:
+        condition: service_healthy
+        # absent when the database is RDS (no `local-db` profile)
+        required: false
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+
+  backend:
+    <<: *backend
+    environment:
+      <<: *s3_env
+      GUNICORN_THREADS: ${GUNICORN_THREADS:-4}
+      GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+      GUNICORN_TIMEOUT: ${GUNICORN_TIMEOUT:-120}
+
+  frontend:
+    <<: *image
+    command: ["nginx-entrypoint.sh"]
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      NGINX_LISTEN_PORT: 8080
+      # every request resolves to the one site, whatever Host a load balancer sends
+      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME:?set SITE_NAME}
+      UPSTREAM_REAL_IP_ADDRESS: ${UPSTREAM_REAL_IP_ADDRESS:-127.0.0.1}
+      UPSTREAM_REAL_IP_HEADER: ${UPSTREAM_REAL_IP_HEADER:-X-Forwarded-For}
+      UPSTREAM_REAL_IP_RECURSIVE: ${UPSTREAM_REAL_IP_RECURSIVE:-off}
+      PROXY_READ_TIMEOUT: ${PROXY_READ_TIMEOUT:-120}
+      CLIENT_MAX_BODY_SIZE: ${CLIENT_MAX_BODY_SIZE:-50m}
+    ports:
+      # with the `https` profile Caddy owns 80/443: set HTTP_BIND=127.0.0.1:8080
+      - "${HTTP_BIND:-0.0.0.0:80}:8080"
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+    depends_on:
+      - backend
+      - websocket
+
+  websocket:
+    <<: *backend
+    command: ["node", "/home/frappe/frappe-bench/apps/frappe/socketio.js"]
+
+  queue-short:
+    <<: *backend
+    command: bench worker --queue short,default
+
+  queue-long:
+    <<: *backend
+    command: bench worker --queue long,default,short
+
+  scheduler:
+    <<: *backend
+    command: bench schedule
+
+  redis-cache:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+
+  redis-queue:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-queue-data:/data
+
+  db:
+    profiles: [local-db]
+    image: mariadb:11.8
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 10s
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-snapshot-isolation=OFF
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      MARIADB_AUTO_UPGRADE: 1
+    volumes:
+      - db-data:/var/lib/mysql
+
+  # automatic HTTPS (Let's Encrypt) for DOMAIN; skip it when an ALB terminates TLS
+  caddy:
+    profiles: [https]
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:-localhost} --to frontend:8080
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+    depends_on:
+      - frontend
+
+volumes:
+  sites:
+  db-data:
+  redis-queue-data:
+  caddy-data:

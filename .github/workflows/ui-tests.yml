@@ -1,0 +1,189 @@
+name: UI Tests
+
+# E2E (Playwright) suite. Heavy gate: runs on the hotfix staging lanes
+# before promoting to their stable branch, plus on demand. Develop stays on the fast lane.
+on:
+  push:
+    branches:
+      - main-hotfix
+      - version-15-hotfix
+      - version-16-hotfix
+  pull_request:
+    branches:
+      - main-hotfix
+      - version-15-hotfix
+      - version-16-hotfix
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FRAPPE_BRANCH: develop
+
+jobs:
+  ui-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    name: Playwright E2E Tests
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          check-latest: true
+
+      - name: Add to Hosts
+        run: echo "127.0.0.1 crm.test" | sudo tee -a /etc/hosts
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Get yarn cache directory path
+        id: yarn-cache-dir-path
+        run: 'echo "dir=$(yarn cache dir)" >> $GITHUB_OUTPUT'
+
+      - name: Cache yarn
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
+          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
+
+      - name: Week number
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Pilot bench
+        id: bench-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/pilot/benches
+            ~/pilot/databases
+            ~/.config/systemd/user
+          key: ${{ runner.os }}-pilot-bench-${{ env.FRAPPE_BRANCH }}-py${{ steps.setup-python.outputs.python-version }}-${{ steps.week.outputs.week }}
+
+      - name: Setup Pilot bench
+        run: |
+          export PATH="$HOME/pilot/bin:$HOME/.local/bin:$PATH"
+          printf '%s\n' "$HOME/pilot/bin" "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          curl -fsSL "https://raw.githubusercontent.com/frappe/pilot/develop/install.sh" | sh
+          [ -d "$HOME/pilot/benches/frappe-bench" ] || pilot new frappe-bench --frappe-branch "$FRAPPE_BRANCH"
+          pilot -b frappe-bench init
+          pilot -b frappe-bench set-bench-config admin_allow_site_to_pilot_communication false
+        env:
+          CI: "Yes"
+
+      - name: Save Pilot bench
+        if: steps.bench-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/pilot/benches
+            ~/pilot/databases
+            ~/.config/systemd/user
+          key: ${{ steps.bench-cache.outputs.cache-primary-key }}
+
+      - name: Install CRM
+        working-directory: /home/runner/pilot/benches/frappe-bench
+        run: |
+          uv pip install --python env/bin/python -e "apps/frappe[test]"
+          pilot get-app https://github.com/frappe/whatsapp
+          pilot get-app "$GITHUB_WORKSPACE" --branch "$GITHUB_SHA"
+          pilot -b frappe-bench start > "$RUNNER_TEMP/pilot.log" 2>&1 &
+          curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
+            http://127.0.0.1:7000/api/v1/health
+          pilot new-site crm.test --admin-password admin --apps frappe whatsapp crm
+        env:
+          CI: "Yes"
+
+      - name: Configure Site for UI Tests
+        working-directory: /home/runner/pilot/benches/frappe-bench
+        run: |
+          pilot frappe --site crm.test set-config allow_tests true
+          pilot frappe --site crm.test set-config host_name "http://crm.test:8000"
+          # Dummy default-outgoing account so send-email queues without real SMTP.
+          pilot frappe --site crm.test console <<'PY'
+          import frappe
+          if not frappe.db.exists("Email Account", {"default_outgoing": 1}):
+              frappe.get_doc({
+                  "doctype": "Email Account",
+                  "email_account_name": "E2E Outgoing",
+                  "email_id": "e2e@example.com",
+                  "smtp_server": "localhost",
+                  "smtp_port": 25,
+                  "enable_outgoing": 1,
+                  "default_outgoing": 1,
+                  "no_smtp_authentication": 1,
+              }).insert(ignore_permissions=True)
+              frappe.db.commit()
+          PY
+
+      - name: Wait for site
+        run: |
+          echo "Waiting for Frappe server to start..."
+          timeout 60 bash -c 'until curl -s http://crm.test:8000 > /dev/null; do sleep 2; done'
+          echo "Frappe server is ready!"
+
+      - name: Install Playwright
+        run: |
+          npm install --ignore-scripts
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright Tests
+        run: npx playwright test
+        env:
+          BASE_URL: http://crm.test:8000
+          FRAPPE_USER: Administrator
+          FRAPPE_PASSWORD: admin
+
+      - name: Upload Playwright Report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+      - name: Upload Test Results
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: test-results
+          path: test-results/
+          retention-days: 7
+
+      - name: Show Pilot logs on failure
+        if: failure()
+        run: |
+          cat "$RUNNER_TEMP/pilot.log" || true
+          echo ""
+          echo "=== Frappe Logs ==="
+          cat ~/pilot/benches/frappe-bench/logs/*.log || true

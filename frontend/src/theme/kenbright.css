@@ -1,0 +1,148 @@
+/*
+ * Kenbright brand theme (primary #0137A6).
+ *
+ * frappe-ui paints every component through semantic CSS variables
+ * (`--surface-*`, `--ink-*`, `--outline-*`, `--focus-outline-*`) declared on
+ * `:root` and `[data-theme="dark"]` in Tailwind's base layer. Redefining a
+ * handful of them here re-brands the whole UI without touching components.
+ *
+ * Two groups are rebound:
+ *
+ * 1. The accent slot, `--surface-gray-10/9/8`. Despite the name, frappe-ui
+ *    uses these as its primary colour: solid buttons and badges, checked
+ *    checkboxes, radios and switches, progress bars, sliders, the selected
+ *    calendar day and the active sidebar marker. Tooltips and toasts use them
+ *    too, so those come out in Kenbright blue as well.
+ *
+ * 2. The `blue` family (surface/ink/outline 1-10): links, blue badges,
+ *    "blue" themed buttons and highlights. The ramp keeps frappe-ui's
+ *    lightness steps (so contrast relationships hold) with the hue moved to
+ *    Kenbright's (262.4deg); the deep steps are pinned to the brand colour.
+ *
+ * Order matters: the dark block must come after the light one. Both selectors
+ * have the same specificity as frappe-ui's own, and this file is imported
+ * after `frappe-ui/style.css`, so the later rule wins.
+ */
+
+:root {
+  /* brand reference values, handy for custom components */
+  --kenbright-primary: #0137a6;
+  --kenbright-primary-hover: #012e8c;
+  --kenbright-primary-active: #012572;
+
+  /* accent slot: primary buttons, checkboxes, switches, radios, progress */
+  --surface-gray-10: var(--kenbright-primary);
+  --surface-gray-9: var(--kenbright-primary-hover);
+  --surface-gray-8: var(--kenbright-primary-active);
+
+  /* Kenbright blue ramp (light) */
+  --kb-50: oklch(0.976 0.01 262.39); /* #f3f7fe */
+  --kb-100: oklch(0.96 0.019 262.39); /* #ebf2ff */
+  --kb-200: oklch(0.925 0.034 262.39); /* #dae7fe */
+  --kb-300: oklch(0.88 0.058 262.39); /* #c3d8ff */
+  --kb-400: oklch(0.73 0.131 262.39); /* #7ba7fa */
+  --kb-500: oklch(0.641 0.191 262.39); /* #4986fe */
+  --kb-600: oklch(0.587 0.188 262.39); /* #3b75ea */
+  --kb-700: oklch(0.561 0.181 262.39); /* #366ddd */
+  --kb-800: oklch(0.477 0.2 262.39); /* #1650cb */
+  --kb-900: #0137a6; /* brand */
+  --kb-950: #012572;
+
+  --surface-blue-1: var(--kb-50);
+  --surface-blue-2: var(--kb-100);
+  --surface-blue-3: var(--kb-200);
+  --surface-blue-4: var(--kb-300);
+  --surface-blue-5: var(--kb-400);
+  --surface-blue-6: var(--kb-500);
+  --surface-blue-7: var(--kb-600);
+  --surface-blue-8: var(--kb-700);
+  --surface-blue-9: var(--kb-800);
+  --surface-blue-10: var(--kb-900);
+
+  --ink-blue-1: var(--kb-100);
+  --ink-blue-2: var(--kb-200);
+  --ink-blue-3: var(--kb-300);
+  --ink-blue-4: var(--kb-400);
+  --ink-blue-5: var(--kb-500);
+  --ink-blue-6: var(--kb-600);
+  --ink-blue-7: var(--kb-700);
+  --ink-blue-8: var(--kb-800);
+  --ink-blue-9: var(--kb-900);
+  /* frappe-ui links use the 500 step (~3.6:1 on white); the 800 step passes WCAG AA */
+  --ink-blue-link: var(--kb-800);
+
+  --outline-blue-1: var(--kb-100);
+  --outline-blue-2: var(--kb-200);
+  --outline-blue-3: var(--kb-300);
+  --outline-blue-4: var(--kb-400);
+  --outline-blue-5: var(--kb-500);
+  --outline-blue-6: var(--kb-600);
+  --outline-blue-7: var(--kb-700);
+  --outline-blue-8: var(--kb-800);
+  --outline-blue-9: var(--kb-900);
+  --outline-blue-10: var(--kb-950);
+
+  /* keyboard focus ring in brand blue instead of grey */
+  --focus-outline-default: 2px solid #0137a666;
+}
+
+[data-theme='dark'] {
+  /* lighter tints: in dark mode the accent carries dark text (`ink-base`) */
+  --kenbright-primary: #7aa3f3;
+  --kenbright-primary-hover: #6a98f1;
+  --kenbright-primary-active: #5b8def;
+
+  --surface-gray-10: var(--kenbright-primary);
+  --surface-gray-9: var(--kenbright-primary-hover);
+  --surface-gray-8: var(--kenbright-primary-active);
+
+  /* Kenbright blue ramp (dark) */
+  --kb-50: oklch(0.896 0.041 262.39); /* #ceddf9 */
+  --kb-100: oklch(0.849 0.068 262.39); /* #b6cefb */
+  --kb-200: oklch(0.777 0.113 262.39); /* #8fb6ff */
+  --kb-300: oklch(0.671 0.167 262.39); /* #5b91fb */
+  --kb-400: oklch(0.586 0.154 262.39); /* #4878d7 */
+  --kb-500: oklch(0.538 0.166 262.39); /* #3668cd */
+  --kb-600: oklch(0.463 0.147 262.39); /* #2853aa */
+  --kb-700: oklch(0.397 0.126 262.39); /* #1f428a */
+  --kb-800: oklch(0.327 0.106 262.39); /* #15316a */
+  --kb-900: oklch(0.305 0.099 262.39); /* #112b60 */
+  --kb-950: oklch(0.255 0.06 262.39); /* #122240 */
+
+  /* dark mode runs the ramp the other way round (1 = darkest surface) */
+  --surface-blue-1: var(--kb-950);
+  --surface-blue-2: var(--kb-900);
+  --surface-blue-3: var(--kb-800);
+  --surface-blue-4: var(--kb-700);
+  --surface-blue-5: var(--kb-600);
+  --surface-blue-6: var(--kb-500);
+  --surface-blue-7: var(--kb-400);
+  --surface-blue-8: var(--kb-300);
+  --surface-blue-9: var(--kb-200);
+  --surface-blue-10: var(--kb-100);
+
+  --ink-blue-1: var(--kb-800);
+  --ink-blue-2: var(--kb-700);
+  --ink-blue-3: var(--kb-600);
+  --ink-blue-4: var(--kb-500);
+  --ink-blue-5: var(--kb-400);
+  --ink-blue-6: var(--kb-300);
+  --ink-blue-7: var(--kb-200);
+  --ink-blue-8: var(--kb-100);
+  --ink-blue-9: var(--kb-50);
+  /* readable on the dark canvas */
+  --ink-blue-link: var(--kb-200);
+
+  --outline-blue-1: var(--kb-900);
+  --outline-blue-2: var(--kb-800);
+  --outline-blue-3: var(--kb-700);
+  --outline-blue-4: var(--kb-600);
+  --outline-blue-5: var(--kb-500);
+  --outline-blue-6: var(--kb-400);
+  --outline-blue-7: var(--kb-300);
+  --outline-blue-8: var(--kb-200);
+  --outline-blue-9: var(--kb-100);
+  --outline-blue-10: var(--kb-50);
+
+  --focus-outline-default: 3px solid #7aa3f380;
+}
